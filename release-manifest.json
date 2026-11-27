@@ -1,5 +1,5 @@
 {
-  "artifact_sha256": "hloeF0UjypSyXSUSU3BA9DpNoQ-BSLylCszWZ91JC4U",
+  "artifact_sha256": "Sl5G1NTVunBEphIqBj-AGHBOLfw9jpLH1eez2gyQHyQ",
   "files": [
     {
       "path": "LICENSE",
@@ -11,7 +11,7 @@
     },
     {
       "path": "agent_core/__init__.py",
-      "sha256": "eTdct995vBQmSoBsvBzCXJ6STzdUDMaWA6yuExeYPBQ"
+      "sha256": "Xtt9FcVgsZ7AkcVkx-1g4JyWepsb1bMAeEC09MYjySk"
     },
     {
       "path": "agent_core/candidates.py",
@@ -51,7 +51,7 @@
     },
     {
       "path": "agent_core/local_promote.py",
-      "sha256": "dUC7J9pqUyZtCJxDkKMmqWFgkcWtW9UfcP8WLVnG9G0"
+      "sha256": "xB9yyM6oMDs-CE4VwsjJAUeUrMBkiyMXkRvF7JubzzY"
     },
     {
       "path": "agent_core/lock.py",
@@ -59,7 +59,7 @@
     },
     {
       "path": "agent_core/match.py",
-      "sha256": "Ub-PR_3sG7AqC9lUzdS0yq7b8rppEPVBesDlliNIDyA"
+      "sha256": "lNy6SXbP8dqz6i-zHUe6vV94WfKpPFHGJPu-Yt4PcOs"
     },
     {
       "path": "agent_core/materializer.py",
@@ -75,7 +75,7 @@
     },
     {
       "path": "agent_core/project_promote.py",
-      "sha256": "vdAz-LkEbFE51b_Mss8Qae9Hi3P9T_Eg7EPnrG8gzFY"
+      "sha256": "FUTfRNgZJDrxFEwqkQwmbbTmnUbgl6J-mWP84ZkbTgM"
     },
     {
       "path": "agent_core/provenance.py",
@@ -83,7 +83,7 @@
     },
     {
       "path": "agent_core/reject.py",
-      "sha256": "aUUjToYXh3TSWDNWRlgwnOUiieqnHq8-wYDqNljl1dY"
+      "sha256": "vey_7u6XqHUkd69S1TfOeSk-URmi7sjlPkFDf-7_EB8"
     },
     {
       "path": "agent_core/repository.py",
@@ -91,7 +91,7 @@
     },
     {
       "path": "agent_core/retire.py",
-      "sha256": "wDr2aEgzWo7avk61ZpS-uigcD-1ATILojV3m-10Mnzo"
+      "sha256": "6CqAkSBIAi-iTOffAXZb--nv_-aQLybk1y9RUX8NKJQ"
     },
     {
       "path": "agent_core/runtime_config.py",
@@ -211,7 +211,7 @@
     },
     {
       "path": "pyproject.toml",
-      "sha256": "-bXcYogHOdxkNvl75YGtRkmsZmuAyX5lKR9ybbMTleU"
+      "sha256": "mMaR7QgoM8UDiZDyOrLi44Duw-Xk4N3AsL-phmlP9VA"
     },
     {
       "path": "runtimes/claude-code/head.md",
@@ -299,5 +299,5 @@
     }
   ],
   "schema": "release-manifest/1",
-  "version": "0.2.4"
+  "version": "0.2.8"
 }

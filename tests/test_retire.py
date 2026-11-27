@@ -269,3 +269,38 @@ def test_lessons_retire_cli_succeeds_and_frozen_promote_preserves_state(tmp_path
         for path in evidence_root.rglob("*") if path.is_file()
     } if evidence_root.exists() else {}
     assert after_evidence == before_evidence
+
+
+@pytest.mark.parametrize("failure,repair", [("missing", "negative.argv"), ("timeout", "timeout_sec")])
+def test_negative_execution_failure_cannot_produce_receipt(tmp_path: Path, failure: str, repair: str) -> None:
+    state = state_tree(tmp_path / "state")
+    manifest = state / "enforcement" / "verifiers.json"
+    payload = json.loads(manifest.read_text())
+    verifier = payload["verifiers"][0]
+    if failure == "missing":
+        verifier["negative"]["argv"] = ["agent-core-test-nonexistent-negative-executable"]
+    else:
+        verifier["negative"]["argv"] = ["<PYTHON>", "-c", "import time; time.sleep(10)"]
+        verifier["timeout_sec"] = 1
+    manifest.write_text(json.dumps(payload))
+    report = inspect_lifecycle(state, tmp_path / "control", verify=True, allow_exec=True, strict=True)
+    assert report.exit_code == 1
+    assert not any(line.startswith("READY_TO_ENFORCED") for line in report.lines)
+    assert repair in "\n".join(report.lines)
+    assert not report.receipts
+    assert not list((tmp_path / "control").rglob("*.json"))
+
+
+@pytest.mark.parametrize("exit_code,repair", [(127, "negative.argv"), (124, "timeout_sec")])
+def test_stored_negative_execution_failure_receipt_is_invalid(tmp_path: Path, exit_code: int, repair: str) -> None:
+    state = state_tree(tmp_path / "state")
+    receipt = verify_once(state, tmp_path / "control")
+    payload = json.loads(receipt.read_text())
+    assert payload["runs"][0]["exit_code"] == 1
+    payload["runs"][0]["exit_code"] = exit_code
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    stored = receipt.parent / (hashlib.sha256(raw).hexdigest() + ".json")
+    stored.write_bytes(raw)
+    check = verify_receipt(state, stored, expected_lesson_id="L-1")
+    assert not check.fresh
+    assert repair in check.reason

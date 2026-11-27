@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -7,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_core import local_promote as local_promote_module
 from agent_core.config import ConfigError
 from agent_core.cli import main as cli_main
 from agent_core.local_promote import apply_local_reject, plan_local_reject
@@ -366,3 +368,150 @@ def test_reject_uses_shared_operation_lock(tmp_path: Path) -> None:
         with pytest.raises(ConfigError, match="FAIL_LOCKED"):
             apply_local_reject(repo, None, plan, plan.plan_hash, config_path=config)
     assert source.is_file()
+
+
+# ExFAT (and FAT/vfat) support neither hard links nor an exclusive rename.
+LINK_UNSUPPORTED = sorted({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP})
+
+
+def refuse_links(monkeypatch: pytest.MonkeyPatch, code: int) -> list[tuple[str, str]]:
+    calls: list[tuple[str, str]] = []
+
+    def refuse(source, destination, *args, **kwargs):
+        calls.append((str(source), str(destination)))
+        raise OSError(code, os.strerror(code), str(destination))
+
+    monkeypatch.setattr(os, "link", refuse)
+    return calls
+
+
+def staged(repo: Path) -> set[str]:
+    return set(git(repo, "diff", "--cached", "--name-only", "--no-renames").stdout.splitlines())
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows already places with rename")
+@pytest.mark.parametrize("code", LINK_UNSUPPORTED)
+def test_reject_moves_candidate_where_hard_links_are_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int,
+) -> None:
+    repo, state, config = setup_state(tmp_path)
+    item, source = make_candidate(repo, state, f"no-link-{code}")
+    raw = source.read_bytes()
+    plan = plan_local_reject(repo, None, item, state_root=state, config_path=config)
+    calls = refuse_links(monkeypatch, code)
+    result = apply_local_reject(repo, None, plan, plan.plan_hash, config_path=config)
+    destination = state / "inbox" / "rejected" / source.name
+    assert calls, "the hard-link placement must have been attempted"
+    assert not source.exists() and destination.read_bytes() == raw
+    assert set(result.changed_paths) == staged(repo) == {destination.relative_to(repo).as_posix()}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows already places with rename")
+def test_reject_without_hard_links_still_never_overwrites_a_racer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, state, config = setup_state(tmp_path)
+    item, source = make_candidate(repo, state, "no-link-race")
+    raw = source.read_bytes()
+    plan = plan_local_reject(repo, None, item, state_root=state, config_path=config)
+    destination = state / "inbox" / "rejected" / source.name
+    refuse_links(monkeypatch, errno.ENOTSUP)
+    monkeypatch.setattr("agent_core.local_promote._before_local_reject_move",
+                        lambda _source, target: target.write_bytes(b"racer"))
+    with pytest.raises(ConfigError, match="FAIL_CANDIDATE_STATE"):
+        apply_local_reject(repo, None, plan, plan.plan_hash, config_path=config)
+    assert source.read_bytes() == raw and destination.read_bytes() == b"racer"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows already places with rename")
+def test_reject_other_link_errors_still_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, state, config = setup_state(tmp_path)
+    item, source = make_candidate(repo, state, "link-eio")
+    raw = source.read_bytes()
+    plan = plan_local_reject(repo, None, item, state_root=state, config_path=config)
+    refuse_links(monkeypatch, errno.EIO)
+    with pytest.raises(ConfigError, match="no-replace reject failed; candidate preserved"):
+        apply_local_reject(repo, None, plan, plan.plan_hash, config_path=config)
+    assert source.read_bytes() == raw
+    assert not (state / "inbox" / "rejected" / source.name).exists() and not staged(repo)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows already places with rename")
+def test_reject_restore_works_where_hard_links_are_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, state, config = setup_state(tmp_path)
+    item, source = make_candidate(repo, state, "no-link-restore")
+    raw = source.read_bytes()
+    plan = plan_local_reject(repo, None, item, state_root=state, config_path=config)
+    original_git = local_promote_module._git
+
+    def fail_add(path: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        if args and args[0] == "add":
+            raise ConfigError("FAIL_GIT", "injected add failure")
+        else:
+            return original_git(path, *args, check=check)
+
+    monkeypatch.setattr(local_promote_module, "_git", fail_add)
+    refuse_links(monkeypatch, errno.ENOTSUP)
+    with pytest.raises(ConfigError, match="injected add failure"):
+        apply_local_reject(repo, None, plan, plan.plan_hash, config_path=config)
+    assert source.read_bytes() == raw
+    assert not (state / "inbox" / "rejected" / source.name).exists()
+
+
+def ignore_project_inbox(repo: Path) -> None:
+    (repo / ".gitignore").write_text(".agents/inbox/\n", encoding="utf-8")
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-q", "-m", "ignore the candidate inbox")
+
+
+def test_reject_in_gitignored_inbox_moves_and_reports_unstaged_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, config = setup_project(tmp_path)
+    ignore_project_inbox(repo)
+    item, source = make_candidate(repo, None, "ignored", project=True)
+    raw = source.read_bytes()
+    destination = source.parent / "rejected" / source.name
+    relative = destination.relative_to(repo).as_posix()
+    base = ["--workspace", str(repo), "--config", str(config), "--id", item]
+    assert reject_main(base) == 0
+    output = capsys.readouterr().out
+    plan_hash = next(line.split(" ", 1)[1] for line in output.splitlines() if line.startswith("PLAN_HASH "))
+    code = reject_main([*base, "--apply", "--plan-hash", plan_hash])
+    applied = capsys.readouterr()
+    assert (code, applied.err) == (0, "")
+    assert destination.read_bytes() == raw and not source.exists()
+    assert f"NOT_STAGED {relative} gitignored" in output.splitlines()
+    assert f"NOT_STAGED {relative} gitignored" in applied.out.splitlines()
+    assert f"PASS lesson_rejected={item}" in applied.out
+    assert not any(line.startswith("STAGED ") for line in applied.out.splitlines())
+    assert not staged(repo)
+
+
+def test_reject_in_unignored_inbox_still_stages_rejected_path(tmp_path: Path) -> None:
+    """Control for the ignored case: an ordinary project inbox is staged as before."""
+    repo, config = setup_project(tmp_path)
+    item, source = make_candidate(repo, None, "not-ignored", project=True)
+    plan = plan_local_reject(repo, None, item, config_path=config)
+    assert not any(line.startswith("NOT_STAGED ") for line in plan.lines)
+    result = apply_local_reject(repo, None, plan, plan.plan_hash, config_path=config)
+    destination = (source.parent / "rejected" / source.name).relative_to(repo).as_posix()
+    assert result.changed_paths == (destination,) and staged(repo) == {destination}
+
+
+def test_reject_tracked_candidate_in_gitignored_inbox_stages_its_deletion(tmp_path: Path) -> None:
+    """A candidate committed before .gitignore matched its inbox: plain git add exits 1 on its deletion."""
+    repo, config = setup_project(tmp_path)
+    item, source = make_candidate(repo, None, "tracked-ignored", project=True)
+    git(repo, "add", "--force", "--", source.relative_to(repo).as_posix())
+    git(repo, "commit", "-q", "-m", "track candidate")
+    ignore_project_inbox(repo)
+    plan = plan_local_reject(repo, None, item, config_path=config)
+    result = apply_local_reject(repo, None, plan, plan.plan_hash, config_path=config)
+    relative = source.relative_to(repo).as_posix()
+    destination = (source.parent / "rejected" / source.name).relative_to(repo).as_posix()
+    assert (result.changed_paths, result.ignored_paths) == ((relative,), (destination,))
+    assert git(repo, "diff", "--cached", "--name-status", "--no-renames").stdout.splitlines() == [f"D\t{relative}"]
+    assert (repo / destination).is_file() and not source.exists()

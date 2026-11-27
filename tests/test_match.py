@@ -264,3 +264,103 @@ def test_cli_output_is_byte_deterministic() -> None:
     first = subprocess.run(command, cwd=ROOT, check=True, capture_output=True).stdout
     second = subprocess.run(command, cwd=ROOT, check=True, capture_output=True).stdout
     assert first == second
+
+
+# Constructed from documented fields; not captured from a real hook event.
+def patch_event(command, tool_name="apply_patch"):
+    return {"hook_event_name": "PreToolUse", "tool_name": tool_name,
+            "tool_input": {"command": command}}
+
+
+def patch_lessons():
+    return [lesson("L-1", "global", "pending", {"paths": ("**/.gitignore",)}),
+            lesson("L-2", "global", "pending", {"cmds": ("launchctl",)}),
+            lesson("L-3", "global", "pending", {"cmds": ("codex exec",)})]
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_patch_path_delivery(tmp_path: Path, absolute: bool) -> None:
+    event = json.loads((FIXTURES / "codex-apply-patch.json").read_text())
+    target = str(tmp_path / ".gitignore") if absolute else ".gitignore"
+    event["tool_input"]["command"] = event["tool_input"]["command"].replace(".gitignore", target)
+    query = match.query_from_payload("codex", "pretool", event)
+    hits, _ = match.match_lessons(patch_lessons(), query)
+    assert [hit.lesson.lesson_id for hit in hits] == ["L-1"]
+    assert query.paths == (target,)
+    assert query.cmds == ()
+
+
+def test_patch_body_is_not_executed() -> None:
+    event = patch_event("*** Begin Patch\n*** Update File: notes.md\n+launchctl and codex exec\n*** End Patch")
+    hits, _ = match.match_lessons(patch_lessons(), match.query_from_payload("codex", "pretool", event))
+    assert hits == []
+
+
+@pytest.mark.parametrize("tool_name", ["apply_patch", "other"])
+def test_patch_headers_order_duplicates_and_body(tool_name: str) -> None:
+    command = ("*** Begin Patch\n*** Add File: a.txt\n*** Update File: b.txt\n"
+               "*** Delete File: c.txt\n*** Move to: d.txt\n*** Update File: b.txt\n"
+               "*** Add File:   \n+*** Update File: fake.txt\n*** End Patch")
+    query = match.query_from_payload("codex", "pretool", patch_event(command, tool_name))
+    assert query.paths == ("a.txt", "b.txt", "c.txt", "d.txt")
+    assert query.cmds == ()
+
+
+def test_patch_incomplete_header_still_delivers() -> None:
+    query = match.query_from_payload("codex", "pretool", patch_event("*** Update File: .gitignore"))
+    assert query.paths == (".gitignore",)
+    assert query.cmds == ()
+
+
+@pytest.mark.parametrize("tool_input", [{}, {"command": None}, {"command": 42},
+                                      {"command": {}}, {"command": [42]},
+                                      {"command": ""}, {"command": "*** Begin Patch"}])
+def test_patch_empty_controls(tool_input) -> None:
+    event = {"hook_event_name": "PreToolUse", "tool_name": "apply_patch", "tool_input": tool_input}
+    query = match.query_from_payload("codex", "pretool", event)
+    assert query.paths == ()
+    assert not match.match_lessons(patch_lessons(), query)[0]
+
+
+def test_patch_heredoc_remains_command() -> None:
+    command = "apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: .gitignore\n*** End Patch\nPATCH"
+    query = match.query_from_payload("codex", "pretool", patch_event(command, "Bash"))
+    assert query.cmds == (command,)
+    assert query.paths == ()
+
+
+def test_patch_list_preserves_non_patch_commands() -> None:
+    command = ["git commit -m ac2", "*** Begin Patch\n*** Update File: .gitignore", "launchctl list"]
+    query = match.query_from_payload("codex", "pretool", patch_event(command, "other"))
+    assert query.cmds == (command[0], command[2])
+    assert query.paths == (".gitignore",)
+
+
+@pytest.mark.parametrize("sample", ["positive", "clean", "empty"])
+def test_patch_hook_stdin(tmp_path: Path, sample: str) -> None:
+    import os
+
+    ledger = tmp_path / "LESSONS.md"
+    ledger.write_text('# Lessons\n<!-- lessons-schema: lessons-ledger/2 -->\n'
+                      '<!-- lessons-scope: global -->\n## 活跃\n' + "".join(
+        f'- **{entry.lesson_id} [pending·通用] {entry.rule}** 触发: synthetic. '
+        f'代价: missing delivery. sink → checks/synthetic.md. when: '
+        + json.dumps(entry.when, separators=(",", ":")) + "\n" for entry in patch_lessons()), encoding="utf-8")
+    event = patch_event("*** Begin Patch\n*** Update File: " +
+                        (".gitignore" if sample == "positive" else "notes.md\n+launchctl and codex exec"))
+    env = {key: value for key, value in os.environ.items() if not key.startswith("AGENT_CORE_HOOK_")}
+    result = subprocess.run(
+        [sys.executable, "-B", "-m", "agent_core.cli", "lessons", "hook", "--runtime", "codex",
+         "--stage", "pretool", "--ledger", str(ledger), "--workspace", str(tmp_path)],
+        input="" if sample == "empty" else json.dumps(event), capture_output=True,
+        text=True, cwd=ROOT, env=env, timeout=20)
+    assert result.returncode == 0
+    if sample == "positive":
+        assert "L-1" in json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+        assert result.stderr == ""
+    else:
+        assert result.stdout == ""
+        if sample == "empty":
+            assert "WARNING lessons hook unavailable" in result.stderr
+        else:
+            assert result.stderr == ""

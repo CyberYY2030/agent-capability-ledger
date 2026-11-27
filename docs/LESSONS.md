@@ -93,6 +93,12 @@ Git 子目录按普通 JSON 解析当前目录的配置，以最后一个同名�
 
 计划哈希绑定候选字节、目标范围和路径、台账原内容、动作与结果 ID。执行时加锁复核，只写目标台账、归档候选并暂存相关路径；不会自动提交、推送或 sync。若台账已写入而后续步骤中断，重新预览并按新计划执行即可收敛。
 
+项目用 `.gitignore` 忽略了候选目录时，`lessons promote` 和 `lessons reject` 照常移动候选，但不暂存被忽略的 `consumed/` 或 `rejected/` 路径。预览和执行各输出一行 `NOT_STAGED <路径> gitignored`，这份清单也绑定在计划哈希里。候选如果在忽略规则生效前已被 Git 跟踪，它的删除仍会暂存。
+
+项目还没有 `.agents/LESSONS.md` 时，入库预览报 `FAIL_SCOPE_REVIEW target ledger missing`，并列出新建台账要写的几行。按提示建好台账后重新预览；不想为这个项目建台账时，改用 `lessons reject`。
+
+在不支持硬链接的文件系统（例如 ExFAT）上，`lessons reject` 先确认目标不存在，再改名移动。这两步之间如果有 agent-core 以外的程序恰好创建了同名文件，该文件会被覆盖；其他 agent-core 操作由同一把锁排除。
+
 每次 apply 后，先提交这次暂存的路径，再预览下一条候选的入库计划。上一条 apply 的暂存改动会阻塞下一条入库，并报 `FAIL_INDEX_CONFLICT`。
 
 Claude Code 的 Stop 自动采集是漏掉显式采集时的后备。它当前生成通用范围、没有 `when` 的候选。审核时，在预览和执行两条入库命令里加上同一个 `--when`，例如 `--when '{"paths":["**/*.sh"]}'`。自动采集不授权入库。
@@ -126,3 +132,7 @@ python3 ~/agent-core-private/engine/templates/check_shell_format.py \
 ```
 
 它只读文件字节，不执行或改写文件；`.sh` 中有 CR 字节（含 CRLF）、路径缺失、符号链接或文件不可读都会失败。普通文档和 PowerShell 文件报告不适用。这个命令由任务卡的交付清单调用；它不会自行注册验证器，也不能证明某次真实文件操作已受检查。
+
+负例退出码 127 表示程序启动失败，请修正 verifier 的 `negative.argv`；124 表示超时，请缩短执行或调整 `timeout_sec`。这两种情况不能生成可用于毕业的收据，已有这两种退出码的收据也无效。校验采用保守的退出码判断：即使负例程序实际运行并主动退出 127 或 124，也会被拒绝。修正后须重新验证。
+
+Codex 的 `apply_patch` 事件从 `tool_input.command` 中的文件头提取路径，支持新增、更新、删除和移动；补丁正文不作为执行命令匹配。以 `*** Begin Patch` 开头的命令文本也按补丁处理，字符串列表逐项判断，其余项保留命令匹配。Bash heredoc 中的补丁仍按完整 Bash 命令匹配。

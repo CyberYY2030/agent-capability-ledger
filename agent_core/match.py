@@ -541,9 +541,25 @@ def query_from_payload(runtime: str, stage: str, payload: Mapping[str, object]) 
             paths.append(value)
     command = tool_input.get("command")
     if isinstance(command, str):
-        cmds.append(command)
+        commands = [command]
     elif isinstance(command, list) and all(isinstance(item, str) for item in command):
-        cmds.extend(command)
+        commands = command
+    else:
+        commands = []
+    for item in commands:
+        is_patch = item.startswith("*** Begin Patch") or (
+            isinstance(command, str) and payload.get("tool_name") == "apply_patch"
+        )
+        if not is_patch:
+            cmds.append(item)
+            continue
+        # Patch bodies describe file contents, not commands being executed.
+        for line in item.splitlines():
+            header = re.match(r"^\*\*\* (?:Add File|Update File|Delete File|Move to):[ \t]*(.*)$", line)
+            if header:
+                target = header.group(1).strip()
+                if target and target not in paths:
+                    paths.append(target)
     return Query(stage="pretool", paths=tuple(paths), cmds=tuple(cmds))
 
 

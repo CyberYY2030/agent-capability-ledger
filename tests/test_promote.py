@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
+from agent_core import local_promote as local_promote_module
 from agent_core.config import ConfigError
 from agent_core.local_promote import PROJECT_CONSUMED, PROJECT_INBOX, PROJECT_LEDGER, apply_local_promote, plan_local_promote, _archive_superseded
 from agent_core.candidates import create_candidate
@@ -482,7 +484,7 @@ def test_local_promote_payload_key_set_is_frozen(tmp_path: Path) -> None:
         "operation_root", "target_git_root", "source_git_root", "canonical_sha256",
         "expected_postimage_sha256", "effective_when", "action", "choice", "update", "supersedes", "result_id",
         "project_id", "state_root", "config_path", "config_sha256", "control_root", "stage_paths",
-        "candidate_identity", "target_identity", "resolved_sources", "exact_facts_sha256", "layout",
+        "ignored_paths", "candidate_identity", "target_identity", "resolved_sources", "exact_facts_sha256", "layout",
         "state_prefix",
     }
 
@@ -821,3 +823,125 @@ def test_local_promote_converges_after_git_add_failure(tmp_path: Path, monkeypat
                                state_root=repo / "state", config_path=config)
     assert rerun.payload["action"] == "converge"
     assert apply_local_promote(repo, None, rerun, rerun.plan_hash, config_path=config).lesson_id == "L-2"
+
+
+def test_project_promote_in_gitignored_inbox_stages_only_the_ledger(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo, control = setup_project(tmp_path)
+    (repo / ".gitignore").write_text(".agents/inbox/\n", encoding="utf-8")
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-q", "-m", "ignore the candidate inbox")
+    item = project_candidate(repo, control, "ignored", when='{"text":["ignored inbox"]}')
+    consumed = (repo / PROJECT_CONSUMED / f"{item}.md").relative_to(repo).as_posix()
+    base = ["--workspace", str(repo), "--config", str(project_host_config(tmp_path)), "--id", item,
+            "--force-new"]
+    assert project_promote_main(base) == 0
+    output = capsys.readouterr().out
+    plan_hash = next(line.split(" ", 1)[1] for line in output.splitlines() if line.startswith("PLAN_HASH "))
+    code = project_promote_main([*base, "--apply", "--plan-hash", plan_hash])
+    applied = capsys.readouterr()
+    assert (code, applied.err) == (0, "")
+    assert (repo / consumed).is_file() and not (repo / PROJECT_INBOX / f"{item}.md").exists()
+    assert f"NOT_STAGED {consumed} gitignored" in output.splitlines()
+    assert f"NOT_STAGED {consumed} gitignored" in applied.out.splitlines()
+    assert "PASS project_promoted=SAMPLE-2" in applied.out
+    assert git(repo, "diff", "--cached", "--name-only").stdout.splitlines() == [PROJECT_LEDGER.as_posix()]
+
+
+def test_project_promote_converges_after_git_add_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo, control = setup_project(tmp_path)
+    config = project_host_config(tmp_path)
+    item = project_candidate(repo, control, "converge", when='{"text":["project converge"]}')
+    plan = plan_local_promote(repo, None, item, force_new=True, config_path=config)
+    original_git = local_promote_module._git
+
+    def fail_add(path: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        if args and args[0] == "add":
+            raise ConfigError("FAIL_GIT", "injected add failure")
+        else:
+            return original_git(path, *args, check=check)
+
+    monkeypatch.setattr(local_promote_module, "_git", fail_add)
+    with pytest.raises(ConfigError, match="injected add failure"):
+        apply_local_promote(repo, None, plan, plan.plan_hash, config_path=config)
+    consumed = repo / PROJECT_CONSUMED / f"{item}.md"
+    assert consumed.is_file() and not (repo / PROJECT_INBOX / f"{item}.md").exists()
+    monkeypatch.setattr(local_promote_module, "_git", original_git)
+    rerun = plan_local_promote(repo, None, item, force_new=True, config_path=config)
+    assert rerun.payload["action"] == "converge"
+    result = apply_local_promote(repo, None, rerun, rerun.plan_hash, config_path=config)
+    assert result.lesson_id == "SAMPLE-2"
+    assert (repo / PROJECT_LEDGER).read_text(encoding="utf-8").count("[[lesson:SAMPLE-2]]") == 1
+    assert set(git(repo, "diff", "--cached", "--name-only").stdout.splitlines()) == {
+        PROJECT_LEDGER.as_posix(), consumed.relative_to(repo).as_posix(),
+    }
+
+
+def test_project_promote_rejects_existing_consumed_before_canonical_write(tmp_path: Path) -> None:
+    repo, control = setup_project(tmp_path)
+    config = project_host_config(tmp_path)
+    item = project_candidate(repo, control, "collision", when='{"text":["project collision"]}')
+    source = repo / PROJECT_INBOX / f"{item}.md"
+    consumed = repo / PROJECT_CONSUMED / source.name
+    consumed.parent.mkdir(); consumed.write_bytes(source.read_bytes())
+    plan = plan_local_promote(repo, None, item, force_new=True, config_path=config)
+    before = (repo / PROJECT_LEDGER).read_bytes()
+    with pytest.raises(ConfigError, match="FAIL_CANDIDATE_STATE"):
+        apply_local_promote(repo, None, plan, plan.plan_hash, config_path=config)
+    assert (repo / PROJECT_LEDGER).read_bytes() == before and source.is_file() and consumed.is_file()
+
+
+def test_project_promote_tracked_candidate_in_gitignored_inbox_stages_its_deletion(tmp_path: Path) -> None:
+    repo, control = setup_project(tmp_path)
+    config = project_host_config(tmp_path)
+    item = project_candidate(repo, control, "tracked-ignored", when='{"text":["tracked ignored"]}')
+    source = (repo / PROJECT_INBOX / f"{item}.md").relative_to(repo).as_posix()
+    git(repo, "add", "--force", "--", source)
+    git(repo, "commit", "-q", "-m", "track candidate")
+    (repo / ".gitignore").write_text(".agents/inbox/\n", encoding="utf-8")
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-q", "-m", "ignore the candidate inbox")
+    plan = plan_local_promote(repo, None, item, force_new=True, config_path=config)
+    result = apply_local_promote(repo, None, plan, plan.plan_hash, config_path=config)
+    assert result.lesson_id == "SAMPLE-2"
+    assert set(git(repo, "diff", "--cached", "--name-status", "--no-renames").stdout.splitlines()) == {
+        f"M\t{PROJECT_LEDGER.as_posix()}", f"D\t{source}",
+    }
+
+
+def test_project_promote_missing_ledger_hint_converges(tmp_path: Path) -> None:
+    repo, control = setup_project(tmp_path)
+    config = project_host_config(tmp_path)
+    item = project_candidate(repo, control, "no-ledger", when='{"text":["missing ledger"]}')
+    git(repo, "rm", "-q", "--", PROJECT_LEDGER.as_posix())
+    git(repo, "commit", "-q", "-m", "drop the project ledger")
+    with pytest.raises(ConfigError, match="FAIL_SCOPE_REVIEW target ledger missing") as failure:
+        plan_local_promote(repo, None, item, force_new=True, config_path=config)
+    hint = str(failure.value).split("RETRY ", 1)[1]
+    # Follow the hint literally: write each quoted line, in order, as the new ledger.
+    (repo / PROJECT_LEDGER).write_text("\n".join(re.findall(r"'([^']+)'", hint)) + "\n", encoding="utf-8")
+    plan = plan_local_promote(repo, None, item, force_new=True, config_path=config)
+    result = apply_local_promote(repo, None, plan, plan.plan_hash, config_path=config)
+    assert result.lesson_id == "SAMPLE-1"
+    assert "[[lesson:SAMPLE-1]]" in (repo / PROJECT_LEDGER).read_text(encoding="utf-8")
+
+
+def test_project_promote_applies_when_bound_state_is_another_repository(tmp_path: Path) -> None:
+    # An installed host.json always names a concrete state_root, which lives in a
+    # different Git repository from the project being promoted into.
+    (tmp_path / "host").mkdir(); (tmp_path / "work").mkdir()
+    state_repo, config, _state_control = setup_monorepo_state(tmp_path / "host")
+    repo, control = setup_project(tmp_path / "work")
+    item = project_candidate(repo, control, "bound-state")
+    state_before = (git(state_repo, "rev-parse", "HEAD").stdout, git(state_repo, "status", "--porcelain").stdout)
+    plan = plan_local_promote(repo, None, item, force_new=True, config_path=config)
+    assert plan.payload["state_root"] == str((state_repo / "state").resolve())
+    result = apply_local_promote(repo, None, plan, plan.plan_hash, config_path=config)
+    assert result.lesson_id == "SAMPLE-2"
+    assert (repo / PROJECT_LEDGER).read_text(encoding="utf-8").count(f"from: {item}.") == 1
+    assert (repo / PROJECT_CONSUMED / f"{item}.md").is_file()
+    assert not (repo / PROJECT_INBOX / f"{item}.md").exists()
+    assert set(git(repo, "diff", "--cached", "--name-only").stdout.split()) == {
+        PROJECT_LEDGER.as_posix(), f"{PROJECT_CONSUMED.as_posix()}/{item}.md"}
+    assert (git(state_repo, "rev-parse", "HEAD").stdout, git(state_repo, "status", "--porcelain").stdout) == state_before

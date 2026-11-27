@@ -54,6 +54,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     for path in result.changed_paths:
         print(f"STAGED {path}")
+    for path in result.ignored_paths:
+        print(f"NOT_STAGED {path} gitignored")
     print(f"PASS lesson_rejected={result.candidate_id}")
     return 0
 

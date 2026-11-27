@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import difflib
+import errno
 import hashlib
 import json
 import os
@@ -29,6 +30,8 @@ CONSUMED = INBOX / "consumed"
 PROJECT_LEDGER = Path(".agents/LESSONS.md")
 PROJECT_INBOX = Path(".agents/inbox")
 PROJECT_CONSUMED = PROJECT_INBOX / "consumed"
+# Filesystems without hard links (ExFAT, FAT) refuse os.link with one of these.
+LINK_UNSUPPORTED_ERRNOS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP})
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -46,12 +49,14 @@ class Plan:
 class ProjectResult:
     lesson_id: str
     changed_paths: tuple[str, ...]
+    ignored_paths: tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class LocalRejectResult:
     candidate_id: str
     changed_paths: tuple[str, ...]
+    ignored_paths: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -84,6 +89,33 @@ def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
         detail = result.stderr.strip() or result.stdout.strip() or "git command failed"
         raise ConfigError("FAIL_GIT", detail)
     return result
+
+
+def local_ignored_paths(repo: Path, path: str) -> tuple[str, ...]:
+    """Return (path,) when Git refuses to stage this untracked path because .gitignore matches it."""
+    result = _git(repo, "check-ignore", "-q", "--", path, check=False)
+    if result.returncode == 0:
+        return (path,)
+    elif result.returncode == 1:
+        return ()
+    else:
+        raise ConfigError("FAIL_GIT", result.stderr.strip() or "git check-ignore failed")
+
+
+def stage_local_paths(repo: Path, paths: tuple[str, ...], tracked_source: str | None) -> None:
+    """Stage reviewed paths; the tracked candidate's deletion goes through git add -u."""
+    added = tuple(path for path in paths if path != tracked_source)
+    if added:
+        _git(repo, "add", "--", *added)
+    else:
+        pass  # only the tracked candidate changed
+    if tracked_source is not None:
+        # Plain git add exits 1 for a tracked deletion when .gitignore matches its directory,
+        # although it stages the deletion; add -u exits 0. See
+        # test_reject_tracked_candidate_in_gitignored_inbox_stages_its_deletion.
+        _git(repo, "add", "-u", "--", tracked_source)
+    else:
+        pass  # an untracked candidate leaves nothing to stage at its source
 
 
 def _canonical_hash(payload: dict[str, Any]) -> str:
@@ -701,7 +733,8 @@ def _local_plan(candidate_id: str, *, repo: Path, candidate_path: Path, source: 
                 effective_when_diagnostics: tuple[str, ...], action: str, review_choice: str, update: str | None,
                 supersedes: str | None, result_id: str,
                 canonical_sha256: str, expected_postimage_sha256: str, source_root: Path, target_root: Path,
-                stage_paths: tuple[str, ...], sources: tuple[tuple[str, str, Path], ...],
+                stage_paths: tuple[str, ...], ignored_paths: tuple[str, ...],
+                sources: tuple[tuple[str, str, Path], ...],
                 lines: tuple[str, ...], state: RepositoryContext | None,
                 preview: tuple[str, ...] = ()) -> Plan:
     candidate_token = _local_file_token(candidate_path, "candidate")
@@ -722,7 +755,7 @@ def _local_plan(candidate_id: str, *, repo: Path, candidate_path: Path, source: 
         "state_root": str(state_root.resolve()) if state_root else None,
         "config_path": str(config_path.resolve()) if config_path else None,
         "config_sha256": hashlib.sha256(config_path.read_bytes()).hexdigest() if config_path else None,
-        "control_root": str(control_root), "stage_paths": stage_paths,
+        "control_root": str(control_root), "stage_paths": stage_paths, "ignored_paths": ignored_paths,
         "candidate_identity": (candidate_token.device, candidate_token.inode, candidate_token.size),
         "target_identity": (target_token.device, target_token.inode, target_token.size),
         "resolved_sources": tuple((scope, store, str(path)) for scope, store, path in sources),
@@ -740,7 +773,8 @@ def _local_plan(candidate_id: str, *, repo: Path, candidate_path: Path, source: 
         f"CANDIDATE_WHEN {item.get('when') or 'null'}",
         f"EFFECTIVE_WHEN source={effective_when_source} value={effective_when or 'null'}",
     ) + effective_when_diagnostics + (
-        f"EXPECTED_POSTIMAGE_SHA256 {expected_postimage_sha256}", f"PLAN_HASH {plan_hash}",
+        f"EXPECTED_POSTIMAGE_SHA256 {expected_postimage_sha256}",
+        *(f"NOT_STAGED {path} gitignored" for path in ignored_paths), f"PLAN_HASH {plan_hash}",
     ) + preview
     return Plan("lessons-promote", candidate_id, "", plan_hash, plan_lines, payload)
 
@@ -754,9 +788,13 @@ def _local_context_from_plan(plan: Plan) -> LocalPromoteContext:
             raise ValueError
         state_value = payload.get("state_root")
         state = _local_state_context(Path(state_value)) if isinstance(state_value, str) else None
-        if state is not None and (state.repo_root != repo or payload.get("layout") != state.layout
+        # A project promote runs in the project repository while the bound state lives
+        # in its own repository, so only the recorded state layout must still match.
+        if state is not None and (payload.get("layout") != state.layout
                                   or payload.get("state_prefix") != state.state_prefix):
             raise ValueError
+        else:
+            pass  # no bound state, or its layout is unchanged since review
         candidate = repo / payload["candidate_path"]
         source = repo / payload["source_path"]
         target = repo / payload["target_path"]
@@ -836,6 +874,16 @@ def plan_local_promote(workspace: Path, control_root: Path | None, candidate_id:
         project_repo, project_id = _project_context(workspace)
     scope, store = _parse_local_scope(requested_scope, project_id)
     sources = _local_promote_sources(workspace, project_id, state)
+    if scope == "project" and not (workspace / PROJECT_LEDGER).is_file():
+        # The candidate already sits in the declared project inbox, so capturing it again cannot converge.
+        raise ConfigError(
+            "FAIL_SCOPE_REVIEW",
+            f"target ledger missing: {PROJECT_LEDGER.as_posix()}; RETRY create it with the lines "
+            f"'<!-- lessons-schema: lessons-ledger/2 -->', '<!-- lessons-scope: project -->', "
+            f"'<!-- lessons-project: {store} -->', '## 活跃' and '## 归档', or lessons reject this candidate",
+        )
+    else:
+        pass  # the target ledger exists; _local_target checks that it is the declared one
     target, label, prefix = _local_target(sources, scope, store)
     try:
         state_relative = target.relative_to(state.state_root) if state is not None else None
@@ -861,6 +909,8 @@ def plan_local_promote(workspace: Path, control_root: Path | None, candidate_id:
     result_id = update_id or prior_result_id or _next_id(ledger_text, scope, prefix)
     expected_entry = _local_entry(effective_item, result_id, label, project=scope == "project", supersedes=supersedes)
     existing = _local_promoted_entry(ledger_text, candidate_id, expected_entry)
+    # A converging rerun finds the consumed leaf already present, and
+    # _resolved_local_path accepts only existing directories, so resolve the parent.
     consumed = source.parent / "consumed" / source.name
     if state is not None:
         try:
@@ -870,13 +920,15 @@ def plan_local_promote(workspace: Path, control_root: Path | None, candidate_id:
         if source_relative_state is not None:
             consumed = _safe_state_path(state, source_relative_state.parent / "consumed" / source.name)
         else:
-            consumed = _resolved_local_path(consumed, "consumed candidate")
+            consumed = _resolved_local_path(consumed.parent, "consumed candidate") / consumed.name
     else:
-        consumed = _resolved_local_path(consumed, "consumed candidate")
+        consumed = _resolved_local_path(consumed.parent, "consumed candidate") / consumed.name
     source_relative = source.relative_to(repo).as_posix(); consumed_relative = consumed.relative_to(repo).as_posix()
     target_relative = target.relative_to(repo).as_posix()
     tracked_source = _git(repo, "ls-files", "--error-unmatch", "--", source_relative, check=False).returncode == 0
-    stage_paths = (target_relative, consumed_relative) + ((source_relative,) if tracked_source else ())
+    ignored_paths = local_ignored_paths(repo, consumed_relative)
+    stage_paths = ((target_relative,) + (() if ignored_paths else (consumed_relative,))
+                   + ((source_relative,) if tracked_source else ()))
     _assert_project_index_clean(repo, (target, source, consumed))
     if existing is not None:
         convergence_advisories = _local_exact_and_advisories(
@@ -892,7 +944,7 @@ def plan_local_promote(workspace: Path, control_root: Path | None, candidate_id:
                            supersedes=supersedes, result_id=existing, canonical_sha256=current_sha256,
                            expected_postimage_sha256=current_sha256,
                            source_root=source_root, target_root=target_root, stage_paths=stage_paths,
-                           sources=sources, lines=convergence_advisories, state=state)
+                           ignored_paths=ignored_paths, sources=sources, lines=convergence_advisories, state=state)
     advisories = _local_exact_and_advisories(sources, item["rule"], (scope, store), update_id)
     postimage_text = _local_render(ledger_text, effective_item, result_id, label, scope, update_id, supersedes)
     expected_postimage_sha256 = hashlib.sha256(postimage_text.encode("utf-8")).hexdigest()
@@ -904,7 +956,7 @@ def plan_local_promote(workspace: Path, control_root: Path | None, candidate_id:
                        action="update" if update_id else "force-new", review_choice="update" if update_id else "force-new",
                        update=update_id, supersedes=supersedes, result_id=result_id,
                        canonical_sha256=hashlib.sha256(target.read_bytes()).hexdigest(), source_root=source_root,
-                       expected_postimage_sha256=expected_postimage_sha256, target_root=target_root, stage_paths=stage_paths, sources=sources,
+                       expected_postimage_sha256=expected_postimage_sha256, target_root=target_root, stage_paths=stage_paths, ignored_paths=ignored_paths, sources=sources,
                        lines=advisories, state=state, preview=_local_preview_lines(ledger_text, postimage_text))
 
 
@@ -971,14 +1023,16 @@ def apply_local_promote(workspace: Path, control_root: Path | None, plan: Plan, 
                 raise ConfigError("FAIL_CANDIDATE_STATE", "consumed candidate; RETRY replan lessons promote")
             consumed.parent.mkdir(parents=True, exist_ok=True)
             context.candidate_path.replace(consumed)
-        staged = [payload["target_path"], consumed.relative_to(repo).as_posix()]
+        ignored_paths = tuple(payload["ignored_paths"])
+        staged = [path for path in (payload["target_path"], consumed.relative_to(repo).as_posix())
+                  if path not in ignored_paths]
         tracked = _git(repo, "ls-files", "--error-unmatch", "--", payload["source_path"], check=False).returncode == 0
         if tracked:
             staged.append(payload["source_path"])
         if tuple(staged) != tuple(payload["stage_paths"]):
             raise ConfigError("FAIL_INPUT_CHANGED", "staging paths; RETRY replan lessons promote")
-        _git(repo, "add", "--", *staged)
-        return ProjectResult(payload["result_id"], tuple(staged))
+        stage_local_paths(repo, tuple(staged), payload["source_path"] if tracked else None)
+        return ProjectResult(payload["result_id"], tuple(staged), ignored_paths)
 
 
 def _local_reject_locations(workspace: Path, state: RepositoryContext | None,
@@ -1025,14 +1079,15 @@ def _local_reject_plan(candidate_id: str, *, repo: Path, source: Path, source_ki
                        config_path: Path | None, control_root: Path) -> Plan:
     source_path = source.relative_to(repo).as_posix()
     destination_path = destination.relative_to(repo).as_posix()
-    stage_paths = (destination_path,) + ((source_path,) if tracked else ())
+    ignored_paths = local_ignored_paths(repo, destination_path)
+    stage_paths = (() if ignored_paths else (destination_path,)) + ((source_path,) if tracked else ())
     payload = {
         "operation": "lessons-reject", "candidate_id": candidate_id, "action": "reject",
         "operation_root": str(repo), "head": head, "source_kind": source_kind,
         "source_path": source_path, "destination_path": destination_path,
         "candidate_sha256": hashlib.sha256(raw).hexdigest(),
         "candidate_identity": (token.device, token.inode, token.size),
-        "source_tracked": tracked, "stage_paths": stage_paths,
+        "source_tracked": tracked, "stage_paths": stage_paths, "ignored_paths": ignored_paths,
         "state_root": str(state_root.resolve()) if state_root else None,
         "layout": state.layout if state else None,
         "state_prefix": state.state_prefix if state else None,
@@ -1052,6 +1107,7 @@ def _local_reject_plan(candidate_id: str, *, repo: Path, source: Path, source_ki
         f"CONTROL root={control_root} filesystem_sha256={payload['control_filesystem_sha256']}",
         f"DESTINATION {destination_path}",
         f"STAGE_PATHS {','.join(stage_paths)}",
+        *(f"NOT_STAGED {path} gitignored" for path in ignored_paths),
         f"CANDIDATE_SHA256 {payload['candidate_sha256']}",
         f"ACTION reject", f"PLAN_HASH {plan_hash}",
     )
@@ -1101,6 +1157,32 @@ def _local_directory_identity(path: Path) -> tuple[int, int]:
         raise ConfigError("FAIL_CANDIDATE_STATE", "rejected parent identity; inspect candidate locations") from exc
 
 
+def local_place_no_replace(source: Path, destination: Path, token: OwnedFileToken) -> None:
+    """Move an owned candidate to an absent destination; callers verify the result."""
+    if os.name == "nt":
+        # Windows rename refuses an existing destination.
+        os.rename(source, destination)
+    else:
+        try:
+            os.link(source, destination)
+        except OSError as exc:
+            if exc.errno not in LINK_UNSUPPORTED_ERRNOS:
+                raise
+            elif os.path.lexists(destination):
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(destination)) from exc
+            else:
+                # ExFAT also refuses renamex_np(RENAME_EXCL), so the absence check and
+                # the rename are two steps. A writer outside agent-core that creates
+                # destination between them is replaced; agent-core writers hold the
+                # operation lock. See test_reject_moves_candidate_where_hard_links_are_unsupported.
+                os.rename(source, destination)
+                return
+        if not _owned_file_matches(source, token, links=2):
+            raise OSError("hard-link identity changed")
+        else:
+            source.unlink()
+
+
 def _local_move_no_replace(source: Path, destination: Path, token: OwnedFileToken, raw: bytes) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination = _resolved_local_path(destination, "rejected candidate")
@@ -1111,13 +1193,7 @@ def _local_move_no_replace(source: Path, destination: Path, token: OwnedFileToke
     if _local_directory_identity(destination.parent) != parent_identity:
         raise ConfigError("FAIL_CANDIDATE_STATE", "rejected parent changed; candidate preserved")
     try:
-        if os.name == "nt":
-            os.rename(source, destination)
-        else:
-            os.link(source, destination)
-            if not _owned_file_matches(source, token, links=2):
-                raise OSError("hard-link identity changed")
-            source.unlink()
+        local_place_no_replace(source, destination, token)
     except (FileExistsError, OSError) as exc:
         raise ConfigError("FAIL_CANDIDATE_STATE", "no-replace reject failed; candidate preserved") from exc
     try:
@@ -1133,13 +1209,7 @@ def _local_reject_restore(destination: Path, source: Path, token: OwnedFileToken
         if (os.path.lexists(source) or not _owned_file_matches(destination, token, links=1)
                 or destination.read_bytes() != raw):
             raise ValueError
-        if os.name == "nt":
-            os.rename(destination, source)
-        else:
-            os.link(destination, source)
-            if not _owned_file_matches(destination, token, links=2):
-                raise OSError("hard-link identity changed")
-            destination.unlink()
+        local_place_no_replace(destination, source, token)
     except (FileExistsError, OSError, ValueError) as exc:
         raise ConfigError("FAIL_REJECT_RECOVERY", "candidate preserved at rejected path; inspect both paths") from exc
     if not _owned_file_matches(source, token, links=1) or source.read_bytes() != raw:
@@ -1180,21 +1250,29 @@ def apply_local_reject(workspace: Path, control_root: Path | None, plan: Plan, p
         _assert_local_index_clean(repo, (source, destination), "lesson reject")
         _local_move_no_replace(source, destination, token, raw)
         stage_paths = tuple(payload["stage_paths"])
-        try:
-            _git(repo, "add", "--", *stage_paths)
-            staged = tuple(filter(None, _git(
-                repo, "diff", "--cached", "--name-only", "--no-renames", "--", *stage_paths,
-            ).stdout.splitlines()))
-            if set(staged) != set(stage_paths):
-                raise ConfigError("FAIL_INPUT_CHANGED", "staging paths; inspect Git index")
-        except (ConfigError, OSError) as exc:
-            _git(repo, "restore", "--staged", "--", *stage_paths, check=False)
-            remaining = _git(
-                repo, "diff", "--cached", "--name-only", "--no-renames", "--", *stage_paths,
-                check=False,
-            )
-            _local_reject_restore(destination, source, token, raw)
-            if remaining.returncode != 0 or remaining.stdout.strip():
-                raise ConfigError("FAIL_REJECT_RECOVERY", "Git index recovery incomplete; inspect staged paths") from exc
-            raise exc
-        return LocalRejectResult(plan.candidate_id, stage_paths)
+        ignored_paths = tuple(payload["ignored_paths"])
+        if stage_paths:
+            try:
+                stage_local_paths(repo, stage_paths, payload["source_path"] if payload["source_tracked"] else None)
+                staged = tuple(filter(None, _git(
+                    repo, "diff", "--cached", "--name-only", "--no-renames", "--", *stage_paths,
+                ).stdout.splitlines()))
+                if set(staged) != set(stage_paths):
+                    raise ConfigError("FAIL_INPUT_CHANGED", "staging paths; inspect Git index")
+                else:
+                    pass  # every reviewed path is staged
+            except (ConfigError, OSError) as exc:
+                _git(repo, "restore", "--staged", "--", *stage_paths, check=False)
+                remaining = _git(
+                    repo, "diff", "--cached", "--name-only", "--no-renames", "--", *stage_paths,
+                    check=False,
+                )
+                _local_reject_restore(destination, source, token, raw)
+                if remaining.returncode != 0 or remaining.stdout.strip():
+                    raise ConfigError("FAIL_REJECT_RECOVERY", "Git index recovery incomplete; inspect staged paths") from exc
+                else:
+                    raise exc
+        else:
+            # Git ignores every path this reject changed; the plan reported each as NOT_STAGED.
+            pass
+        return LocalRejectResult(plan.candidate_id, stage_paths, ignored_paths)

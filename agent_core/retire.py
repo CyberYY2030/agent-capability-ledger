@@ -296,6 +296,10 @@ def _generate_receipt(workspace: Path, control_root: Path, record: LessonRecord,
             _run("positive", verifier["positive"]["argv"], cwd, verifier["timeout_sec"])]
     runs.extend(_run("consumer", item["consumer_probe"]["argv"], cwd, verifier["timeout_sec"])
                 for item in verifier["consumers"])
+    if runs[0]["exit_code"] == 127:
+        raise ConfigError("FAIL_NEGATIVE_START", f"{record.lesson_id}: negative program did not start; fix verifier negative.argv")
+    if runs[0]["exit_code"] == 124:
+        raise ConfigError("FAIL_NEGATIVE_TIMEOUT", f"{record.lesson_id}: negative timed out; shorten execution or adjust timeout_sec")
     if runs[0]["exit_code"] == 0:
         raise ConfigError("FAIL_NEGATIVE_GREEN", record.lesson_id)
     if runs[1]["exit_code"] != 0:
@@ -410,6 +414,10 @@ def verify_receipt(workspace: Path, receipt_path: Path, *, expected_lesson_id: s
     if current_inputs != payload.get("inputs") or verifier["enforcement_scope"] != payload.get("enforcement_scope"):
         return _invalid_receipt("related_input files", payload, digest)
     runs = payload["runs"]
+    if runs[0].get("exit_code") == 127:
+        return _invalid_receipt("receipt_negative_start: negative program did not start; fix verifier negative.argv", payload, digest)
+    if runs[0].get("exit_code") == 124:
+        return _invalid_receipt("receipt_negative_timeout: negative timed out; shorten execution or adjust timeout_sec", payload, digest)
     if runs[0].get("kind") != "negative" or runs[0].get("exit_code") == 0:
         return _invalid_receipt("receipt_negative", payload, digest)
     if runs[1].get("kind") != "positive" or runs[1].get("exit_code") != 0:
